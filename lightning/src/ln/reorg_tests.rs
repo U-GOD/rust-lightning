@@ -15,7 +15,7 @@ use crate::chain::channelmonitor::{
 };
 use crate::chain::transaction::OutPoint;
 use crate::chain::{BlockLocator, Confirm};
-use crate::events::{ClosureReason, Event, HTLCHandlingFailureType};
+use crate::events::{BumpTransactionEvent, ClosureReason, Event, HTLCHandlingFailureType};
 use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, Init, MessageSendEvent};
 use crate::ln::types::ChannelId;
 use crate::sign::OutputSpender;
@@ -710,13 +710,19 @@ fn test_set_outpoints_partial_claiming() {
 		node_txn.clear();
 	}
 
-	//// Disconnect one more block and then reconnect multiple no transaction should be generated
+	// Disconnect the block containing the remote commitment and then reconnect multiple. Node A
+	// should broadcast its own commitment and only claim HTLCs from that one.
 	disconnect_blocks(&nodes[0], 1);
 	connect_blocks(&nodes[0], 15);
 	{
-		let mut node_txn = nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap();
-		assert_eq!(node_txn.len(), 0);
-		node_txn.clear();
+		let node_txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+		let commitment_tx = &node_txn[0];
+		check_spends!(commitment_tx, chan.3);
+		assert_ne!(commitment_tx.compute_txid(), remote_txn[0].compute_txid());
+		assert!(node_txn.len() > 1);
+		for htlc_tx in node_txn[1..].iter() {
+			check_spends!(htlc_tx, commitment_tx);
+		}
 	}
 }
 
@@ -747,6 +753,19 @@ fn do_test_to_remote_after_local_detection(style: ConnectStyle) {
 	let remote_txn_a = get_local_commitment_txn!(nodes[0], chan_id);
 	let remote_txn_b = get_local_commitment_txn!(nodes[1], chan_id);
 
+	// Drains the pending monitor events, checking that they're all attempts to broadcast the node's
+	// own commitment transaction, and returns how many there were.
+	let drain_close_events = |node: &Node| {
+		let events = node.chain_monitor.chain_monitor.get_and_clear_pending_events();
+		for event in events.iter() {
+			assert!(matches!(
+				event,
+				Event::BumpTransaction(BumpTransactionEvent::ChannelClose { .. })
+			));
+		}
+		events.len()
+	};
+
 	mine_transaction(&nodes[0], &remote_txn_a[0]);
 	mine_transaction(&nodes[1], &remote_txn_a[0]);
 
@@ -765,26 +784,27 @@ fn do_test_to_remote_after_local_detection(style: ConnectStyle) {
 	disconnect_blocks(&nodes[0], 1);
 	disconnect_blocks(&nodes[1], 1);
 
+	// With the confirmed commitment gone, both nodes should try to get their own confirmed.
 	assert!(nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
 	assert!(nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
-	assert!(nodes[0].chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
-	assert!(nodes[1].chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
+	assert_eq!(drain_close_events(&nodes[0]), 1);
+	assert_eq!(drain_close_events(&nodes[1]), 1);
 
 	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 1);
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
 
 	assert!(nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
 	assert!(nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
-	assert!(nodes[0].chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
-	assert!(nodes[1].chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
+	drain_close_events(&nodes[0]);
+	drain_close_events(&nodes[1]);
 
 	mine_transaction(&nodes[0], &remote_txn_b[0]);
 	mine_transaction(&nodes[1], &remote_txn_b[0]);
 
 	assert!(nodes[0].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
 	assert!(nodes[1].tx_broadcaster.txn_broadcasted.lock().unwrap().is_empty());
-	assert!(nodes[0].chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
-	assert!(nodes[1].chain_monitor.chain_monitor.get_and_clear_pending_events().is_empty());
+	drain_close_events(&nodes[0]);
+	drain_close_events(&nodes[1]);
 
 	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 1);
 	connect_blocks(&nodes[1], ANTI_REORG_DELAY - 1);
@@ -1011,8 +1031,15 @@ fn test_htlc_preimage_claim_prev_counterparty_commitment_after_current_counterpa
 	disconnect_blocks(&nodes[0], 1);
 	disconnect_blocks(&nodes[1], 1);
 
+	// Without a confirmed commitment, B broadcasts its own until another one confirms.
+	let txn = nodes[1].tx_broadcaster.txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	check_spends!(txn[0], funding_tx);
+	assert_ne!(txn[0].compute_txid(), current_commitment_a.compute_txid());
+
 	mine_transaction(&nodes[0], &prev_commitment_a);
 	mine_transaction(&nodes[1], &prev_commitment_a);
+	nodes[1].tx_broadcaster.clear();
 
 	// Provide the preimage now, such that we only claim from the previous commitment (since it's
 	// currently confirmed) and not the latest.
@@ -1343,6 +1370,176 @@ fn test_retries_own_commitment_broadcast_after_reorg() {
 	do_test_retries_own_commitment_broadcast_after_reorg(true, false, true);
 	do_test_retries_own_commitment_broadcast_after_reorg(false, true, false);
 	do_test_retries_own_commitment_broadcast_after_reorg(false, true, true);
+}
+
+fn do_test_broadcasts_own_commitment_after_counterparty_commitment_reorg(
+	keyed_anchors: bool, p2a_anchor: bool, reload: bool, only_update_best_block: bool,
+) {
+	// Tests that a node which never broadcast its own commitment, as the counterparty's had already
+	// confirmed when the channel was closed, broadcasts it once the counterparty's is reorged out.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let mut config = test_default_channel_config();
+	config.channel_handshake_config.negotiate_anchors_zero_fee_htlc_tx = keyed_anchors;
+	config.channel_handshake_config.negotiate_anchor_zero_fee_commitments = p2a_anchor;
+	let persister;
+	let new_chain_monitor;
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(config.clone()), Some(config.clone())]);
+	let nodes_0_deserialized;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	provide_anchor_reserves(&nodes);
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	// Confirm B's commitment on A, without A having broadcast its own.
+	let mut txn = get_local_commitment_txn!(nodes[1], chan_id);
+	assert_eq!(txn.len(), 1);
+	let commitment_b = txn.pop().unwrap();
+	check_spends!(commitment_b, funding_tx);
+
+	mine_transaction(&nodes[0], &commitment_b);
+	let reason = ClosureReason::CommitmentTxConfirmed;
+	check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100_000);
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+
+	if reload {
+		let serialized_node = nodes[0].node.encode();
+		let serialized_monitor = get_monitor!(nodes[0], chan_id).encode();
+		reload_node!(
+			nodes[0],
+			config,
+			&serialized_node,
+			&[&serialized_monitor[..]],
+			persister,
+			new_chain_monitor,
+			nodes_0_deserialized
+		);
+		assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+	}
+
+	// Reorg out B's commitment. A should now broadcast its own.
+	if only_update_best_block {
+		let (header, height) = {
+			let mut blocks = nodes[0].blocks.lock().unwrap();
+			blocks.pop().unwrap();
+			let (block, height) = blocks.last().unwrap();
+			(block.header, *height)
+		};
+		nodes[0].chain_monitor.chain_monitor.best_block_updated(&header, height);
+		nodes[0].node.best_block_updated(&header, height);
+	} else {
+		disconnect_blocks(&nodes[0], 1);
+	}
+	connect_blocks(&nodes[0], 2);
+	if keyed_anchors || p2a_anchor {
+		handle_bump_close_event(&nodes[0]);
+	}
+	let mut txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	txn.retain(|tx| tx.input[0].previous_output.txid == funding_tx.compute_txid());
+	assert_eq!(txn.len(), 1);
+	let commitment_a = txn.pop().unwrap();
+	check_spends!(commitment_a, funding_tx);
+	assert_ne!(commitment_a.compute_txid(), commitment_b.compute_txid());
+
+	// The balance should be claimable once A's commitment confirms.
+	mine_transaction(&nodes[0], &commitment_a);
+	let balances = get_monitor!(nodes[0], chan_id).get_claimable_balances();
+	assert_eq!(balances.len(), 1);
+	assert!(matches!(balances[0], Balance::ClaimableAwaitingConfirmations { .. }));
+}
+
+#[test]
+fn test_broadcasts_own_commitment_after_counterparty_commitment_reorg() {
+	for (keyed_anchors, p2a_anchor) in [(false, false), (true, false), (false, true)] {
+		for reload in [false, true] {
+			for only_update_best_block in [false, true] {
+				do_test_broadcasts_own_commitment_after_counterparty_commitment_reorg(
+					keyed_anchors,
+					p2a_anchor,
+					reload,
+					only_update_best_block,
+				);
+			}
+		}
+	}
+}
+
+#[test]
+fn test_no_commitment_broadcast_after_coop_close_reorg() {
+	// Tests that a reorg of a cooperative closing transaction doesn't cause us to broadcast our
+	// commitment, as the closing transaction can simply confirm again.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	let (_, _, closing_tx) = close_channel(&nodes[0], &nodes[1], &chan_id, funding_tx, true);
+	let reason_0 = ClosureReason::CounterpartyInitiatedCooperativeClosure;
+	check_closed_event(&nodes[0], 1, reason_0, &[node_id_1], 100_000);
+	let reason_1 = ClosureReason::LocallyInitiatedCooperativeClosure;
+	check_closed_event(&nodes[1], 1, reason_1, &[node_id_0], 100_000);
+
+	mine_transaction(&nodes[0], &closing_tx);
+	nodes[0].tx_broadcaster.clear();
+	disconnect_blocks(&nodes[0], 1);
+	connect_blocks(&nodes[0], 2);
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+}
+
+#[test]
+fn test_no_stale_commitment_broadcast_after_unknown_commitment_reorg() {
+	// Tests that if a commitment which we don't know about confirms, i.e. we lost state, we don't
+	// broadcast our own, possibly revoked, commitment if the unknown one is reorged out.
+	let mut chanmon_cfgs = create_chanmon_cfgs(2);
+	chanmon_cfgs[0].keys_manager.disable_revocation_policy_check = true;
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let persister;
+	let new_chain_monitor;
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg.clone())]);
+	let nodes_0_deserialized;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+
+	// Advance the channel state, then reload A with the state from before.
+	let stale_node = nodes[0].node.encode();
+	let stale_monitor = get_monitor!(nodes[0], chan_id).encode();
+	send_payment(&nodes[0], &[&nodes[1]], 10_000_000);
+	let commitment_b = get_local_commitment_txn!(nodes[1], chan_id).remove(0);
+	check_spends!(commitment_b, funding_tx);
+	reload_node!(
+		nodes[0],
+		legacy_cfg,
+		&stale_node,
+		&[&stale_monitor[..]],
+		persister,
+		new_chain_monitor,
+		nodes_0_deserialized
+	);
+
+	mine_transaction(&nodes[0], &commitment_b);
+	let reason = ClosureReason::CommitmentTxConfirmed;
+	check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100_000);
+	check_added_monitors(&nodes[0], 1);
+	nodes[0].tx_broadcaster.clear();
+
+	disconnect_blocks(&nodes[0], 1);
+	connect_blocks(&nodes[0], 2);
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
 }
 
 fn do_test_split_htlc_expiry_tracking(use_third_htlc: bool, reorg_out: bool, p2a_anchor: bool) {
@@ -1781,8 +1978,9 @@ fn do_test_reorg_resurrect_split_htlc_package_with_future_locktime(style: Connec
 	disconnect_blocks(&nodes[0], disconnect);
 	println!("[repro] survived the disconnect, height now {}", nodes[0].best_block_info().1);
 
-	// The failed merge must not discard the resurrected package. On the next block it should be
-	// registered as an independent claim and broadcast on its own.
+	// The failed merge must not discard the resurrected package. It should be registered as an
+	// independent claim and broadcast on its own, which happens once node A broadcasts its own
+	// commitment as a result of the reorg.
 	connect_blocks(&nodes[0], 1);
 	let early_htlc_outpoint = partial_claim_tx.input[0].previous_output;
 	let txn = nodes[0].tx_broadcaster.txn_broadcast();
@@ -1790,7 +1988,7 @@ fn do_test_reorg_resurrect_split_htlc_package_with_future_locktime(style: Connec
 		.iter()
 		.find(|tx| tx.input.len() == 1 && tx.input[0].previous_output == early_htlc_outpoint)
 		.expect("the resurrected HTLC package must be broadcast as an independent claim");
-	assert_eq!(independent_claim.lock_time.to_consensus_u32(), new_best_height + 1);
+	assert_eq!(independent_claim.lock_time.to_consensus_u32(), new_best_height);
 }
 
 #[test]

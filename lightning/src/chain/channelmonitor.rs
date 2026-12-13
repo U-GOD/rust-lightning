@@ -1418,8 +1418,9 @@ pub(crate) struct ChannelMonitorImpl<Signer: EcdsaChannelSigner> {
 	lockdown_from_offchain: bool,
 
 	// Set once we've signed a holder commitment transaction and handed it over to our
-	// OnchainTxHandler. After this is set, no future updates to our holder commitment transactions
-	// may occur, and we fail any such monitor updates.
+	// OnchainTxHandler, or would have if another commitment transaction wasn't already confirmed.
+	// After this is set, no future updates to our holder commitment transactions may occur, and we
+	// fail any such monitor updates.
 	//
 	// In case of update rejection due to a locally already signed commitment transaction, we
 	// nevertheless store update content to track in case of concurrent broadcast by another
@@ -4065,6 +4066,45 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		Ok(())
 	}
 
+	/// Returns whether a transaction spending the funding output has confirmed, but could still be
+	/// reorged out.
+	fn is_funding_spend_awaiting_threshold_conf(&self) -> bool {
+		self.onchain_events_awaiting_threshold_conf
+			.iter()
+			.any(|entry| matches!(entry.event, OnchainEvent::FundingSpendConfirmation { .. }))
+	}
+
+	/// Returns whether a commitment transaction we know about has confirmed, but could still be
+	/// reorged out.
+	///
+	/// This is not the case for a cooperative closing transaction, nor for a counterparty commitment
+	/// transaction we've never seen. The latter implies we've lost state, in which case our latest
+	/// holder commitment transaction may be revoked and must not be broadcast automatically.
+	fn is_known_commitment_awaiting_threshold_conf(&self) -> bool {
+		self.onchain_events_awaiting_threshold_conf.iter().any(|entry| match entry.event {
+			OnchainEvent::FundingSpendConfirmation { on_local_output_csv, .. } => {
+				on_local_output_csv.is_some()
+					|| self.counterparty_commitment_txn_on_chain.contains_key(&entry.txid)
+			},
+			_ => false,
+		})
+	}
+
+	/// Returns whether we have to broadcast our holder commitment transaction following a reorg.
+	///
+	/// `had_funding_spend` is whether [`Self::is_funding_spend_awaiting_threshold_conf`] was true
+	/// prior to the reorg. Must be called after the [`OnchainTxHandler`] has processed the reorg, as
+	/// there's nothing to do if it is still tracking a claim for the funding output.
+	fn should_broadcast_after_funding_spend_reorg(&self, had_funding_spend: bool) -> bool {
+		let funding_spend_reorged =
+			had_funding_spend && !self.is_funding_spend_awaiting_threshold_conf();
+		if !funding_spend_reorged || !self.holder_tx_signed {
+			return false;
+		}
+		let funding_outpoint = get_confirmed_funding_scope!(self).funding_outpoint();
+		!self.onchain_tx_handler.is_output_spend_pending(&funding_outpoint.into_bitcoin_outpoint())
+	}
+
 	/// Returns the txid of the confirmed transaction which spends the funding output and the
 	/// maximum height at which it can have confirmed. If we tracked the exact confirmation
 	/// height of the spend we return it, which is always the case for funding spends which
@@ -4646,11 +4686,13 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 						// There's no need to broadcast our commitment transaction if we've seen one
 						// confirmed (even with 1 confirmation) as it'll be rejected as
 						// duplicate/conflicting.
-						let detected_funding_spend = self.funding_spend_confirmed.is_some() ||
-							self.onchain_events_awaiting_threshold_conf.iter().any(
-								|event| matches!(event.event, OnchainEvent::FundingSpendConfirmation { .. }));
-						if detected_funding_spend {
+						if self.funding_spend_confirmed.is_some() || self.is_funding_spend_awaiting_threshold_conf() {
 							log_trace!(logger, "Avoiding commitment broadcast, already detected confirmed spend onchain");
+							// If the confirmed commitment is reorged out, we'll have to broadcast ours
+							// after all, so track that we intended to.
+							if self.is_known_commitment_awaiting_threshold_conf() {
+								self.holder_tx_signed = true;
+							}
 							continue;
 						}
 						self.queue_latest_holder_commitment_txn_for_broadcast(broadcaster, &bounded_fee_estimator, logger, true);
@@ -5943,12 +5985,16 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		} else if block_hash != self.best_block.block_hash {
 			self.best_block = BlockLocator::new(block_hash, height);
 			log_trace!(logger, "Best block re-orged, replaced with new block {} at height {}", block_hash, height);
+			let had_funding_spend = self.is_funding_spend_awaiting_threshold_conf();
 			self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= height);
 
 			let conf_target = self.closure_conf_target();
 			self.onchain_tx_handler.blocks_disconnected(
 				height, &broadcaster, conf_target, &self.destination_script, fee_estimator, logger,
 			);
+			if self.should_broadcast_after_funding_spend_reorg(had_funding_spend) {
+				self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, true);
+			}
 			Vec::new()
 		} else { Vec::new() }
 	}
@@ -6524,6 +6570,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		//We may discard:
 		//- htlc update there as failure-trigger tx (revoked commitment tx, non-revoked commitment tx, HTLC-timeout tx) has been disconnected
 		//- maturing spendable output has transaction paying us has been disconnected
+		let had_funding_spend = self.is_funding_spend_awaiting_threshold_conf();
 		self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= new_height);
 
 		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
@@ -6555,14 +6602,13 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		self.onchain_tx_handler.blocks_disconnected(
 			new_height, &broadcaster, conf_target, &self.destination_script, &bounded_fee_estimator, logger
 		);
+		self.best_block = fork_point;
 
 		// Only attempt to broadcast the new commitment after the `block_disconnected` call above so that
 		// it doesn't get removed from the set of pending claims.
-		if should_broadcast_commitment {
+		if should_broadcast_commitment || self.should_broadcast_after_funding_spend_reorg(had_funding_spend) {
 			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, &bounded_fee_estimator, logger, true);
 		}
-
-		self.best_block = fork_point;
 	}
 
 	#[rustfmt::skip]
@@ -6573,6 +6619,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		fee_estimator: &LowerBoundedFeeEstimator<F>,
 		logger: &WithContext<L>,
 	) {
+		let had_funding_spend = self.is_funding_spend_awaiting_threshold_conf();
 		let mut removed_height = None;
 		for entry in self.onchain_events_awaiting_threshold_conf.iter() {
 			if entry.txid == *txid {
@@ -6620,7 +6667,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 
 		// Only attempt to broadcast the new commitment after the `transaction_unconfirmed` call above so
 		//  that it doesn't get removed from the set of pending claims.
-		if should_broadcast_commitment {
+		if should_broadcast_commitment || self.should_broadcast_after_funding_spend_reorg(had_funding_spend) {
 			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, true);
 		}
 	}
