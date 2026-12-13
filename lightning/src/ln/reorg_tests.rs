@@ -17,6 +17,7 @@ use crate::chain::transaction::OutPoint;
 use crate::chain::{BlockLocator, Confirm};
 use crate::events::{BumpTransactionEvent, ClosureReason, Event, HTLCHandlingFailureType};
 use crate::ln::msgs::{BaseMessageHandler, ChannelMessageHandler, Init, MessageSendEvent};
+use crate::ln::splicing_tests::{do_initiate_splice_in, splice_channel};
 use crate::ln::types::ChannelId;
 use crate::sign::OutputSpender;
 use crate::types::payment::PaymentHash;
@@ -27,6 +28,7 @@ use crate::util::test_channel_signer::TestChannelSigner;
 use bitcoin::opcodes;
 use bitcoin::script::Builder;
 use bitcoin::secp256k1::Secp256k1;
+use bitcoin::{Amount, Txid};
 
 use crate::prelude::*;
 
@@ -1372,6 +1374,28 @@ fn test_retries_own_commitment_broadcast_after_reorg() {
 	do_test_retries_own_commitment_broadcast_after_reorg(false, true, true);
 }
 
+/// Disconnects blocks while only notifying the node of the new best block, i.e., without calling
+/// [`Confirm::transaction_unconfirmed`] for the transactions they contain.
+fn disconnect_blocks_best_block_only(node: &Node, count: u32) {
+	let (header, height) = {
+		let mut blocks = node.blocks.lock().unwrap();
+		for _ in 0..count {
+			blocks.pop().unwrap();
+		}
+		let (block, height) = blocks.last().unwrap();
+		(block.header, *height)
+	};
+	node.chain_monitor.chain_monitor.best_block_updated(&header, height);
+	node.node.best_block_updated(&header, height);
+}
+
+/// Returns the txids of the transactions the node rebroadcasts for all of its pending claims.
+fn rebroadcast_claims(node: &Node) -> Vec<Txid> {
+	node.tx_broadcaster.clear();
+	node.chain_monitor.chain_monitor.rebroadcast_pending_claims();
+	node.tx_broadcaster.unique_txn_broadcast().iter().map(|tx| tx.compute_txid()).collect()
+}
+
 fn do_test_broadcasts_own_commitment_after_counterparty_commitment_reorg(
 	keyed_anchors: bool, p2a_anchor: bool, reload: bool, only_update_best_block: bool,
 ) {
@@ -1424,14 +1448,7 @@ fn do_test_broadcasts_own_commitment_after_counterparty_commitment_reorg(
 
 	// Reorg out B's commitment. A should now broadcast its own.
 	if only_update_best_block {
-		let (header, height) = {
-			let mut blocks = nodes[0].blocks.lock().unwrap();
-			blocks.pop().unwrap();
-			let (block, height) = blocks.last().unwrap();
-			(block.header, *height)
-		};
-		nodes[0].chain_monitor.chain_monitor.best_block_updated(&header, height);
-		nodes[0].node.best_block_updated(&header, height);
+		disconnect_blocks_best_block_only(&nodes[0], 1);
 	} else {
 		disconnect_blocks(&nodes[0], 1);
 	}
@@ -1540,6 +1557,284 @@ fn test_no_stale_commitment_broadcast_after_unknown_commitment_reorg() {
 	disconnect_blocks(&nodes[0], 1);
 	connect_blocks(&nodes[0], 2);
 	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+}
+
+fn do_test_no_early_htlc_timeout_after_commitment_reorg(style: ConnectStyle) {
+	// Tests that if the counterparty's commitment is reorged out, and we broadcast our own instead,
+	// we don't also broadcast HTLC timeouts which only were final at the height of the old tip.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	*nodes[0].connect_style.borrow_mut() = style;
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+	let (_, payment_hash, ..) = route_payment(&nodes[0], &[&nodes[1]], 10_000_000);
+
+	let commitment_b = get_local_commitment_txn!(nodes[1], chan_id).remove(0);
+	let txn_a = get_local_commitment_txn!(nodes[0], chan_id);
+	assert_eq!(txn_a.len(), 2);
+	let htlc_expiry = txn_a[1].lock_time.to_consensus_u32();
+
+	// Confirm B's commitment right before the HTLC expires, and have the tip move past the expiry.
+	connect_blocks(&nodes[0], htlc_expiry - 2 - nodes[0].best_block_info().1);
+	mine_transaction(&nodes[0], &commitment_b);
+	let reason = ClosureReason::CommitmentTxConfirmed;
+	check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100_000);
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	connect_blocks(&nodes[0], 2);
+	assert_eq!(nodes[0].best_block_info().1, htlc_expiry + 1);
+	nodes[0].tx_broadcaster.clear();
+
+	// Reorg out B's commitment. Only A's commitment is valid at the new tip.
+	disconnect_blocks(&nodes[0], 3);
+	let txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	assert_eq!(txn[0].compute_txid(), txn_a[0].compute_txid());
+	check_spends!(txn[0], funding_tx);
+
+	// Once the chain grows past the expiry again, the HTLC timeout should follow.
+	connect_blocks(&nodes[0], 4);
+	let mut txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	txn.retain(|tx| tx.input[0].previous_output.txid == txn_a[0].compute_txid());
+	assert_eq!(txn.len(), 1);
+	let htlc_timeout = txn.pop().unwrap();
+	check_spends!(htlc_timeout, txn_a[0]);
+	assert_eq!(htlc_timeout.lock_time.to_consensus_u32(), htlc_expiry);
+
+	mine_transaction(&nodes[0], &txn_a[0]);
+	mine_transaction(&nodes[0], &htlc_timeout);
+	connect_blocks(&nodes[0], ANTI_REORG_DELAY - 1);
+	expect_payment_failed!(nodes[0], payment_hash, false);
+	check_added_monitors(&nodes[0], 1);
+}
+
+#[test]
+fn test_no_early_htlc_timeout_after_commitment_reorg() {
+	do_test_no_early_htlc_timeout_after_commitment_reorg(ConnectStyle::BestBlockFirst);
+	do_test_no_early_htlc_timeout_after_commitment_reorg(
+		ConnectStyle::BestBlockFirstSkippingBlocks,
+	);
+	do_test_no_early_htlc_timeout_after_commitment_reorg(ConnectStyle::BestBlockFirstReorgsOnlyTip);
+	do_test_no_early_htlc_timeout_after_commitment_reorg(ConnectStyle::TransactionsFirst);
+	do_test_no_early_htlc_timeout_after_commitment_reorg(
+		ConnectStyle::TransactionsFirstSkippingBlocks,
+	);
+	do_test_no_early_htlc_timeout_after_commitment_reorg(
+		ConnectStyle::TransactionsFirstReorgsOnlyTip,
+	);
+	do_test_no_early_htlc_timeout_after_commitment_reorg(ConnectStyle::FullBlockViaListen);
+}
+
+fn do_test_no_early_htlc_timeout_after_splice_reorg(style: ConnectStyle) {
+	// Tests that if we closed a channel with a confirmed splice, which is then reorged out, we
+	// broadcast our commitment for the previous funding without any HTLC timeouts which only were
+	// final at the height of the old tip.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	*nodes[0].connect_style.borrow_mut() = style;
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+	provide_utxo_reserves(&nodes, 1, Amount::ONE_BTC);
+	route_payment(&nodes[0], &[&nodes[1]], 10_000_000);
+	let contribution =
+		do_initiate_splice_in(&nodes[0], &nodes[1], chan_id, Amount::from_sat(50_000));
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], chan_id, contribution);
+
+	let txn_a = get_local_commitment_txn!(nodes[0], chan_id);
+	assert_eq!(txn_a.len(), 2);
+	check_spends!(txn_a[0], funding_tx);
+	let htlc_expiry = txn_a[1].lock_time.to_consensus_u32();
+
+	connect_blocks(&nodes[0], htlc_expiry - 2 - nodes[0].best_block_info().1);
+	mine_transaction(&nodes[0], &splice_tx);
+	connect_blocks(&nodes[0], 2);
+	assert_eq!(nodes[0].best_block_info().1, htlc_expiry + 1);
+
+	let message = "test".to_owned();
+	nodes[0]
+		.node
+		.force_close_broadcasting_latest_txn(&chan_id, &node_id_1, message.clone())
+		.unwrap();
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100_000);
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	let txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	check_spends!(txn[0], splice_tx);
+
+	disconnect_blocks(&nodes[0], 3);
+	let txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	assert_eq!(txn[0].compute_txid(), txn_a[0].compute_txid());
+
+	connect_blocks(&nodes[0], 4);
+	let mut txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	txn.retain(|tx| tx.input[0].previous_output.txid == txn_a[0].compute_txid());
+	assert_eq!(txn.len(), 1);
+	check_spends!(txn[0], txn_a[0]);
+	assert_eq!(txn[0].lock_time.to_consensus_u32(), htlc_expiry);
+}
+
+#[test]
+fn test_no_early_htlc_timeout_after_splice_reorg() {
+	do_test_no_early_htlc_timeout_after_splice_reorg(ConnectStyle::BestBlockFirst);
+	do_test_no_early_htlc_timeout_after_splice_reorg(ConnectStyle::BestBlockFirstReorgsOnlyTip);
+	do_test_no_early_htlc_timeout_after_splice_reorg(ConnectStyle::TransactionsFirstSkippingBlocks);
+	do_test_no_early_htlc_timeout_after_splice_reorg(ConnectStyle::TransactionsFirstReorgsOnlyTip);
+	do_test_no_early_htlc_timeout_after_splice_reorg(ConnectStyle::FullBlockViaListen);
+}
+
+fn do_test_best_block_reorg_below_splice_and_commitment(reload: bool) {
+	// Tests that if a reorg, which we only learn about via the new best block, drops both a splice
+	// and the counterparty's commitment spending it, we broadcast our commitment for the previous
+	// funding and keep doing so across further reorgs.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let persister;
+	let new_chain_monitor;
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg.clone())]);
+	let nodes_0_deserialized;
+	let mut nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_0 = nodes[0].node.get_our_node_id();
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let (_, _, chan_id, funding_tx) = create_announced_chan_between_nodes(&nodes, 0, 1);
+	provide_utxo_reserves(&nodes, 1, Amount::ONE_BTC);
+	let contribution =
+		do_initiate_splice_in(&nodes[0], &nodes[1], chan_id, Amount::from_sat(50_000));
+	let (splice_tx, _) = splice_channel(&nodes[0], &nodes[1], chan_id, contribution);
+	connect_blocks(&nodes[0], 5);
+	mine_transaction(&nodes[0], &splice_tx);
+	mine_transaction(&nodes[1], &splice_tx);
+
+	let message = "test".to_owned();
+	nodes[1]
+		.node
+		.force_close_broadcasting_latest_txn(&chan_id, &node_id_0, message.clone())
+		.unwrap();
+	let reason = ClosureReason::HolderForceClosed { broadcasted_latest_txn: Some(true), message };
+	check_closed_event(&nodes[1], 1, reason, &[node_id_0], 100_000);
+	check_closed_broadcast(&nodes[1], 1, true);
+	check_added_monitors(&nodes[1], 1);
+	let commitment_b = nodes[1].tx_broadcaster.txn_broadcast().remove(0);
+	check_spends!(commitment_b, splice_tx);
+
+	mine_transaction(&nodes[0], &commitment_b);
+	let reason = ClosureReason::CommitmentTxConfirmed;
+	check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100_000);
+	check_closed_broadcast(&nodes[0], 1, true);
+	check_added_monitors(&nodes[0], 1);
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+
+	if reload {
+		let serialized_node = nodes[0].node.encode();
+		let serialized_monitor = get_monitor!(nodes[0], chan_id).encode();
+		reload_node!(
+			nodes[0],
+			legacy_cfg,
+			&serialized_node,
+			&[&serialized_monitor[..]],
+			persister,
+			new_chain_monitor,
+			nodes_0_deserialized
+		);
+		assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+	}
+
+	disconnect_blocks_best_block_only(&nodes[0], 2);
+	let txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	assert_eq!(txn[0].input[0].previous_output.txid, funding_tx.compute_txid());
+	check_spends!(txn[0], funding_tx);
+	assert!(!get_monitor!(nodes[0], chan_id)
+		.get_relevant_txids()
+		.iter()
+		.any(|(txid, _, _)| *txid == splice_tx.compute_txid()));
+
+	// The client may only tell us about the individual transactions afterwards, which shouldn't have
+	// any further effect.
+	for tx in [&commitment_b, &splice_tx] {
+		nodes[0].chain_monitor.chain_monitor.transaction_unconfirmed(&tx.compute_txid());
+		nodes[0].node.transaction_unconfirmed(&tx.compute_txid());
+	}
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+	assert_eq!(rebroadcast_claims(&nodes[0]), [txn[0].compute_txid()]);
+
+	// The previous funding has long been confirmed, so reorgs on top of it don't affect our claim.
+	disconnect_blocks_best_block_only(&nodes[0], 3);
+	assert_eq!(rebroadcast_claims(&nodes[0]), [txn[0].compute_txid()]);
+
+	// If the splice confirms again, we should switch back to our commitment spending it.
+	mine_transaction(&nodes[0], &splice_tx);
+	let txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	check_spends!(txn[0], splice_tx);
+}
+
+#[test]
+fn test_best_block_reorg_below_splice_and_commitment() {
+	do_test_best_block_reorg_below_splice_and_commitment(false);
+	do_test_best_block_reorg_below_splice_and_commitment(true);
+}
+
+fn do_test_commitment_claim_survives_funding_reorg(only_update_best_block: bool) {
+	// Tests that if a reorg drops both the funding transaction and the counterparty's commitment
+	// confirmed in the same block, we don't treat our claim on the funding output as if it was
+	// created above the new tip, as it'd otherwise be dropped once the next block is reorged out.
+	let chanmon_cfgs = create_chanmon_cfgs(2);
+	let node_cfgs = create_node_cfgs(2, &chanmon_cfgs);
+	let legacy_cfg = test_legacy_channel_config();
+	let node_chanmgrs =
+		create_node_chanmgrs(2, &node_cfgs, &[Some(legacy_cfg.clone()), Some(legacy_cfg)]);
+	let nodes = create_network(2, &node_cfgs, &node_chanmgrs);
+	let node_id_1 = nodes[1].node.get_our_node_id();
+
+	let funding_tx = create_chan_between_nodes_with_value_init(&nodes[0], &nodes[1], 100_000, 0);
+	let chan_id = nodes[0].node.list_channels()[0].channel_id;
+	let commitment_b = get_local_commitment_txn!(nodes[1], chan_id).remove(0);
+
+	connect_blocks(&nodes[0], 5);
+	let fork_height = nodes[0].best_block_info().1;
+	mine_transactions(&nodes[0], &[&funding_tx, &commitment_b]);
+	let reason = ClosureReason::CommitmentTxConfirmed;
+	check_closed_event(&nodes[0], 1, reason, &[node_id_1], 100_000);
+	check_added_monitors(&nodes[0], 1);
+	nodes[0].node.get_and_clear_pending_msg_events();
+	assert!(nodes[0].tx_broadcaster.txn_broadcast().is_empty());
+
+	if !only_update_best_block {
+		nodes[0].chain_monitor.chain_monitor.transaction_unconfirmed(&commitment_b.compute_txid());
+	}
+	disconnect_blocks_best_block_only(&nodes[0], 1);
+	let txn = nodes[0].tx_broadcaster.unique_txn_broadcast();
+	assert_eq!(txn.len(), 1);
+	check_spends!(txn[0], funding_tx);
+	assert_ne!(txn[0].compute_txid(), commitment_b.compute_txid());
+	assert_eq!(rebroadcast_claims(&nodes[0]), [txn[0].compute_txid()]);
+
+	// Reorg to the same fork point once more.
+	connect_blocks(&nodes[0], 1);
+	disconnect_blocks_best_block_only(&nodes[0], 1);
+	assert_eq!(nodes[0].best_block_info().1, fork_height);
+	assert_eq!(rebroadcast_claims(&nodes[0]), [txn[0].compute_txid()]);
+}
+
+#[test]
+fn test_commitment_claim_survives_funding_reorg() {
+	do_test_commitment_claim_survives_funding_reorg(true);
+	do_test_commitment_claim_survives_funding_reorg(false);
 }
 
 fn do_test_split_htlc_expiry_tracking(use_third_htlc: bool, reorg_out: bool, p2a_anchor: bool) {

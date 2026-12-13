@@ -2547,10 +2547,12 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitor<Signer> {
 		let fee_estimator = LowerBoundedFeeEstimator::new(fee_estimator);
 		let logger = WithChannelMonitor::from_impl(logger, &*inner, None);
 
+		let cur_height = inner.best_block.height;
 		inner.queue_latest_holder_commitment_txn_for_broadcast(
 			broadcaster,
 			&fee_estimator,
 			&logger,
+			cur_height,
 			false,
 		);
 	}
@@ -4090,6 +4092,44 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		})
 	}
 
+	/// Forgets about any confirmation of a funding transaction above `new_height` following a reorg.
+	///
+	/// Returns whether we have to broadcast our holder commitment transaction, as the confirmed
+	/// funding transaction changed and the channel was already closed. This must only happen after
+	/// the [`OnchainTxHandler`] has processed the reorg, such that it doesn't drop the new claim.
+	fn funding_confirmations_disconnected<L: Logger>(
+		&mut self, new_height: u32, logger: &WithContext<L>,
+	) -> bool {
+		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
+		if let Some((conf_height, _)) = self.funding_tx_confirmed_in.as_ref() {
+			if *conf_height > new_height {
+				log_info!(
+					logger,
+					"Funding transaction {} was unconfirmed",
+					self.funding.funding_txid()
+				);
+				self.funding_tx_confirmed_in.take();
+			}
+		}
+
+		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
+		if let Some((txid, conf_height, _)) = self.alternative_funding_confirmed.as_ref() {
+			if *conf_height > new_height {
+				log_info!(logger, "Alternative funding transaction {} was unconfirmed", txid);
+				self.alternative_funding_confirmed.take();
+				if self.holder_tx_signed || self.funding_spend_seen {
+					// Cancel any previous claims that are no longer valid as they stemmed from a
+					// different funding transaction.
+					let new_holder_commitment_txid =
+						self.funding.current_holder_commitment_tx.trust().txid();
+					self.cancel_prev_commitment_claims(logger, &new_holder_commitment_txid);
+					return true;
+				}
+			}
+		}
+		false
+	}
+
 	/// Returns whether we have to broadcast our holder commitment transaction following a reorg.
 	///
 	/// `had_funding_spend` is whether [`Self::is_funding_spend_awaiting_threshold_conf`] was true
@@ -4232,7 +4272,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 
 	#[rustfmt::skip]
 	fn generate_claimable_outpoints_and_watch_outputs(
-		&mut self, generate_monitor_event_with_reason: Option<ClosureReason>,
+		&mut self, generate_monitor_event_with_reason: Option<ClosureReason>, cur_height: u32,
 		require_funding_seen: bool,
 	) -> (Vec<PackageTemplate>, Vec<TransactionOutputs>) {
 		let funding = get_confirmed_funding_scope!(self);
@@ -4245,7 +4285,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		let commitment_package = PackageTemplate::build_package(
 			funding_outpoint.txid.clone(), funding_outpoint.index as u32,
 			PackageSolvingData::HolderFundingOutput(funding_outp),
-			self.best_block.height,
+			cur_height,
 		);
 		let mut claimable_outpoints = vec![commitment_package];
 		if let Some(reason) = generate_monitor_event_with_reason {
@@ -4285,7 +4325,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			// assuming it gets confirmed in the next block. Sadly, we have code which considers
 			// "not yet confirmed" things as discardable, so we cannot do that here.
 			let (mut new_outpoints, _) = self.get_broadcasted_holder_claims(
-				funding, holder_commitment_tx, self.best_block.height,
+				funding, holder_commitment_tx, cur_height,
 			);
 			let new_outputs = self.get_broadcasted_holder_watch_outputs(holder_commitment_tx);
 			if !new_outputs.is_empty() {
@@ -4304,17 +4344,20 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 	/// broadcast unconfirmable holder commitment transactions before the funding is visible.
 	/// See also [`ChannelMonitor::broadcast_latest_holder_commitment_txn`].
 	///
+	/// `cur_height` is the height claims are generated at. It should be that of the best block,
+	/// unless we know that block was reorged out, but haven't been told about the new one yet.
+	///
 	/// [`ChannelMonitor::broadcast_latest_holder_commitment_txn`]: crate::chain::channelmonitor::ChannelMonitor::broadcast_latest_holder_commitment_txn
 	pub(crate) fn queue_latest_holder_commitment_txn_for_broadcast<B: BroadcasterInterface, F: FeeEstimator, L: Logger>(
 		&mut self, broadcaster: &B, fee_estimator: &LowerBoundedFeeEstimator<F>, logger: &WithContext<L>,
-		require_funding_seen: bool,
+		cur_height: u32, require_funding_seen: bool,
 	) {
 		let reason = ClosureReason::HolderForceClosed {
 			broadcasted_latest_txn: Some(true),
 			message: "ChannelMonitor-initiated commitment transaction broadcast".to_owned(),
 		};
 		let (claimable_outpoints, _) =
-			self.generate_claimable_outpoints_and_watch_outputs(Some(reason), require_funding_seen);
+			self.generate_claimable_outpoints_and_watch_outputs(Some(reason), cur_height, require_funding_seen);
 		// In manual-broadcast mode, if `require_funding_seen` is true and we have not yet observed
 		// the funding transaction on-chain, do not queue any transactions.
 		if require_funding_seen && self.is_manual_broadcast && !self.funding_seen_onchain {
@@ -4330,9 +4373,10 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			.alternative_funding_confirmed
 			.map(|(_, height, _)| height)
 			.or(self.funding_tx_confirmed_in.map(|(height, _)| height))
-			.unwrap_or(self.best_block.height);
+			.unwrap_or(cur_height);
+		debug_assert!(funding_conf_height <= cur_height);
 		self.onchain_tx_handler.update_claims_view_from_requests(
-			claimable_outpoints, funding_conf_height, self.best_block.height, broadcaster,
+			claimable_outpoints, funding_conf_height, cur_height, broadcaster,
 			conf_target, &self.destination_script, fee_estimator, logger,
 		);
 	}
@@ -4695,7 +4739,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 							}
 							continue;
 						}
-						self.queue_latest_holder_commitment_txn_for_broadcast(broadcaster, &bounded_fee_estimator, logger, true);
+						self.queue_latest_holder_commitment_txn_for_broadcast(broadcaster, &bounded_fee_estimator, logger, self.best_block.height, true);
 					} else if !self.holder_tx_signed {
 						log_error!(logger, "WARNING: You have a potentially-unsafe holder commitment transaction available to broadcast");
 						log_error!(logger, "    in channel monitor!");
@@ -5987,13 +6031,17 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			log_trace!(logger, "Best block re-orged, replaced with new block {} at height {}", block_hash, height);
 			let had_funding_spend = self.is_funding_spend_awaiting_threshold_conf();
 			self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= height);
+			let should_broadcast_commitment = self.funding_confirmations_disconnected(height, logger);
 
 			let conf_target = self.closure_conf_target();
 			self.onchain_tx_handler.blocks_disconnected(
 				height, &broadcaster, conf_target, &self.destination_script, fee_estimator, logger,
 			);
-			if self.should_broadcast_after_funding_spend_reorg(had_funding_spend) {
-				self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, true);
+
+			// Only attempt to broadcast the new commitment after the `blocks_disconnected` call above so
+			// that it doesn't get removed from the set of pending claims.
+			if should_broadcast_commitment || self.should_broadcast_after_funding_spend_reorg(had_funding_spend) {
+				self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, height, true);
 			}
 			Vec::new()
 		} else { Vec::new() }
@@ -6272,7 +6320,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 
 		if should_broadcast_commitment {
 			let (mut claimables, mut outputs) =
-				self.generate_claimable_outpoints_and_watch_outputs(None, false);
+				self.generate_claimable_outpoints_and_watch_outputs(None, self.best_block.height, false);
 			claimable_outpoints.append(&mut claimables);
 			watch_outputs.append(&mut outputs);
 		}
@@ -6309,7 +6357,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 			if let Some(payment_hash) = should_broadcast {
 				let reason = ClosureReason::HTLCsTimedOut { payment_hash: Some(payment_hash) };
 				let (mut new_outpoints, mut new_outputs) =
-					self.generate_claimable_outpoints_and_watch_outputs(Some(reason), false);
+					self.generate_claimable_outpoints_and_watch_outputs(Some(reason), self.best_block.height, false);
 				if !self.is_manual_broadcast || self.funding_seen_onchain {
 					claimable_outpoints.append(&mut new_outpoints);
 					watch_outputs.append(&mut new_outputs);
@@ -6572,30 +6620,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		//- maturing spendable output has transaction paying us has been disconnected
 		let had_funding_spend = self.is_funding_spend_awaiting_threshold_conf();
 		self.onchain_events_awaiting_threshold_conf.retain(|ref entry| entry.height <= new_height);
-
-		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
-		if let Some((conf_height, _)) = self.funding_tx_confirmed_in.as_ref() {
-			if *conf_height > new_height {
-				self.funding_tx_confirmed_in.take();
-			}
-		}
-
-		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
-		let mut should_broadcast_commitment = false;
-		if let Some((_, conf_height, _)) = self.alternative_funding_confirmed.as_ref() {
-			if *conf_height > new_height {
-				self.alternative_funding_confirmed.take();
-				if self.holder_tx_signed || self.funding_spend_seen {
-					// Cancel any previous claims that are no longer valid as they stemmed from a
-					// different funding transaction.
-					let new_holder_commitment_txid =
-						self.funding.current_holder_commitment_tx.trust().txid();
-					self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
-
-					should_broadcast_commitment = true;
-				}
-			}
-		}
+		let should_broadcast_commitment = self.funding_confirmations_disconnected(new_height, logger);
 
 		let bounded_fee_estimator = LowerBoundedFeeEstimator::new(fee_estimator);
 		let conf_target = self.closure_conf_target();
@@ -6607,7 +6632,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Only attempt to broadcast the new commitment after the `block_disconnected` call above so that
 		// it doesn't get removed from the set of pending claims.
 		if should_broadcast_commitment || self.should_broadcast_after_funding_spend_reorg(had_funding_spend) {
-			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, &bounded_fee_estimator, logger, true);
+			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, &bounded_fee_estimator, logger, new_height, true);
 		}
 	}
 
@@ -6620,45 +6645,32 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		logger: &WithContext<L>,
 	) {
 		let had_funding_spend = self.is_funding_spend_awaiting_threshold_conf();
-		let mut removed_height = None;
-		for entry in self.onchain_events_awaiting_threshold_conf.iter() {
-			if entry.txid == *txid {
-				removed_height = Some(entry.height);
-				break;
-			}
-		}
+		// The funding transactions are tracked separately from any other on-chain events.
+		let removed_height = self.onchain_events_awaiting_threshold_conf.iter()
+			.find(|entry| entry.txid == *txid)
+			.map(|entry| entry.height)
+			.or_else(|| self.alternative_funding_confirmed
+				.filter(|(funding_txid, _, _)| funding_txid == txid)
+				.map(|(_, conf_height, _)| conf_height))
+			.or_else(|| self.funding_tx_confirmed_in
+				.filter(|_| self.funding.funding_txid() == *txid)
+				.map(|(conf_height, _)| conf_height));
 
+		// We may not have been told about the new best block yet, so make sure we don't consider
+		// anything at or above the height that was reorged out to be part of the current chain.
+		let mut new_height = self.best_block.height;
+		let mut should_broadcast_commitment = false;
 		if let Some(removed_height) = removed_height {
 			log_info!(logger, "transaction_unconfirmed of txid {} implies height {} was reorg'd out", txid, removed_height);
+			new_height = cmp::min(new_height, removed_height.saturating_sub(1));
 			self.onchain_events_awaiting_threshold_conf.retain(|ref entry| if entry.height >= removed_height {
 				log_info!(logger, "Transaction {} reorg'd out", entry.txid);
 				false
 			} else { true });
+			should_broadcast_commitment = self.funding_confirmations_disconnected(new_height, logger);
 		}
 
 		debug_assert!(!self.onchain_events_awaiting_threshold_conf.iter().any(|ref entry| entry.txid == *txid));
-
-		if self.funding_tx_confirmed_in.is_some() && self.funding.funding_txid() == *txid {
-			log_info!(logger, "Funding transaction {} was unconfirmed", txid);
-			self.funding_tx_confirmed_in.take();
-		}
-
-		// TODO: Replace with `take_if` once our MSRV is >= 1.80.
-		let mut should_broadcast_commitment = false;
-		if let Some((alternative_funding_txid, _, _)) = self.alternative_funding_confirmed.as_ref() {
-			if alternative_funding_txid == txid {
-				self.alternative_funding_confirmed.take();
-				if self.holder_tx_signed || self.funding_spend_seen {
-					// Cancel any previous claims that are no longer valid as they stemmed from a
-					// different funding transaction.
-					let new_holder_commitment_txid =
-						self.funding.current_holder_commitment_tx.trust().txid();
-					self.cancel_prev_commitment_claims(&logger, &new_holder_commitment_txid);
-
-					should_broadcast_commitment = true;
-				}
-			}
-		}
 
 		let conf_target = self.closure_conf_target();
 		self.onchain_tx_handler.transaction_unconfirmed(
@@ -6668,7 +6680,7 @@ impl<Signer: EcdsaChannelSigner> ChannelMonitorImpl<Signer> {
 		// Only attempt to broadcast the new commitment after the `transaction_unconfirmed` call above so
 		//  that it doesn't get removed from the set of pending claims.
 		if should_broadcast_commitment || self.should_broadcast_after_funding_spend_reorg(had_funding_spend) {
-			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, true);
+			self.queue_latest_holder_commitment_txn_for_broadcast(&broadcaster, fee_estimator, logger, new_height, true);
 		}
 	}
 
